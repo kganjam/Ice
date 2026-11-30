@@ -94,8 +94,28 @@ final class MenuBarManager: ObservableObject {
     /// in its own overflow is never drawn, and must not cause a reveal every
     /// time the Ice Bar opens.
     private var missingImageCaptureAttempts = Set<MenuBarItemTag>()
-    /// Processes of hidden apps whose items a reveal already tried to find.
+    /// Processes a reveal already looked for an unread item in.
     private var unseenItemSearches = Set<pid_t>()
+    /// The latest read of every app's items while they were revealed. Apps
+    /// launched since may own an item Ice hasn't read.
+    private var lastRevealedRead = NSRunningApplication.current.launchDate ?? .now
+    /// The running Ice Bar refresh (see `refreshIceBar(for:)`).
+    private var iceBarRefreshTask: Task<Void, Never>?
+    /// The menu bar picture a refresh reveals under (`MenuBarFreezeOverlay`).
+    private var iceBarRefreshFreeze: AnyObject?
+    /// Reveals held by Ice Bar refreshes. Separate from `iceBarRevealDepth`,
+    /// which belongs to click-throughs: a click on Ice's button cancels a
+    /// click-through, and must not mistake a refresh for one.
+    private var iceBarRefreshReveals = 0
+    /// When the last Ice Bar refresh ended.
+    private var lastIceBarRefresh: ContinuousClock.Instant?
+    /// The Ice Bar refreshes on opening unless it did within this interval.
+    private static let iceBarRefreshInterval = Duration.seconds(2)
+
+    /// Whether a double-click on Ice's button has put every item on the menu
+    /// bar (macOS 27 with the Ice Bar). Any click on the button, or hiding the
+    /// section, ends it.
+    private(set) var isShowingAllItems = false
 
     /// The managed sections in the menu bar.
     let sections = [
@@ -133,6 +153,7 @@ final class MenuBarManager: ObservableObject {
                 logger.notice("Disallowed-apps mode is off; re-allowing what Ice had disallowed")
                 disallowedAppsMode.restoreAll()
             }
+            MacOS27DebugCommands.install(menuBarManager: self)
         }
     }
 
@@ -237,8 +258,13 @@ final class MenuBarManager: ObservableObject {
             // Concealed items aren't drawn, so the Ice Bar can only show
             // images captured while they are still on the bar. Without this
             // every tile fell back to the app icon after a display change.
-            if let appState, appState.settings.general.useIceBar, !assessmentMode.isConcealing {
-                if await !appState.imageCache.captureMacOS27Images(for: .hidden, onlyIfMissing: true) {
+            // Every tile is recaptured, not only missing ones: an image
+            // otherwise kept the item's state from whenever it was first
+            // taken (OneDrive's sync status, Teams' presence). An Ice Bar
+            // refresh that just captured them all is not repeated.
+            if let appState, appState.settings.general.useIceBar, !assessmentMode.isConcealing,
+               !appState.imageCache.capturedIceBarImages(for: .hidden, within: .seconds(1)) {
+                if await !appState.imageCache.captureMacOS27Images(for: .hidden, onlyIfMissing: false) {
                     // At launch or login MenuBarAgent may still be laying
                     // items out; one more try before they're concealed.
                     try? await Task.sleep(for: .milliseconds(500))
@@ -290,57 +316,179 @@ final class MenuBarManager: ObservableObject {
         return notes
     }
 
-    /// Items registered after the section was concealed were never drawn, so
-    /// their Ice Bar tiles fall back to the app's icon. When the Ice Bar opens
-    /// with such tiles, reveal the items for a moment and capture them, once
-    /// per item.
+    /// Brings the Ice Bar's tiles up to date as it opens. Concealed items
+    /// aren't drawn on macOS 27, so a tile's image dates from the last time
+    /// its item was on the bar, and an app that (re)started while concealed
+    /// has no tile at all. Ice covers the menu bar with a picture of itself
+    /// (`MenuBarFreezeOverlay`), reveals the items underneath, re-reads every
+    /// app's items if a process may own an unread one, captures the tiles and
+    /// conceals again; the bar doesn't visibly change. Runs on every opening
+    /// unless one ran within `iceBarRefreshInterval`.
     @available(macOS 27.0, *)
-    func captureMissingIceBarImages(for section: MenuBarSection.Name) {
-        guard let appState, iceBarRevealDepth == 0, !macOS27Controller.isLayoutEditing,
-              ScreenCapture.cachedCheckPermissions() else { return }
+    func refreshIceBar(for section: MenuBarSection.Name) {
+        guard let appState, iceBarRefreshTask == nil, iceBarRevealDepth == 0, !isShowingAllItems,
+              !macOS27Controller.isLayoutEditing, ScreenCapture.cachedCheckPermissions() else { return }
         // Disallowed apps aren't laid out at all; a reveal doesn't draw them.
         if MacOS27DisallowedAppsMode.isEnabled, !MacOS27AssessmentMode.isEnabled { return }
-        let missing = iceBarItems(for: section).filter {
+        let tiles = iceBarItems(for: section)
+        let missing = tiles.filter {
             appState.imageCache.images[$0.tag] == nil && !missingImageCaptureAttempts.contains($0.tag)
         }
-        // A hidden app that started (or restarted) after the conceal has an
-        // item that was never drawn, so it isn't enumerated at all.
-        let unseen = section == .hidden && MacOS27AssessmentMode.isEnabled ? unseenHiddenApps() : []
-        guard !missing.isEmpty || !unseen.isEmpty else { return }
+        let unread = section == .hidden ? unreadProcesses() : []
+        let isDue = lastIceBarRefresh.map { $0.duration(to: .now) >= Self.iceBarRefreshInterval } ?? true
+        guard isDue || !missing.isEmpty || !unread.isEmpty else { return }
         if missingImageCaptureAttempts.count > 512 { missingImageCaptureAttempts.removeAll() }
         missingImageCaptureAttempts.formUnion(missing.map(\.tag))
         if unseenItemSearches.count > 512 { unseenItemSearches.removeAll() }
-        unseenItemSearches.formUnion(unseen.map(\.processIdentifier))
-        logger.notice("Ice Bar: \(missing.count, privacy: .public) tiles have no image, \(unseen.count, privacy: .public) hidden apps no item (\(unseen.compactMap(\.bundleIdentifier).joined(separator: ","), privacy: .public)); revealing to capture them")
-        Task { [weak self] in
+        unseenItemSearches.formUnion(unread.map(\.pid))
+        let unreadNames = unread.map { $0.bundleIdentifier ?? "pid \($0.pid)" }.joined(separator: ",")
+        logger.notice("Ice Bar refresh: \(tiles.count, privacy: .public) tiles, \(missing.count, privacy: .public) without an image, \(unread.count, privacy: .public) processes with unread items (\(unreadNames, privacy: .public))")
+        let clock = ContinuousClock()
+        let started = clock.now
+        iceBarRefreshTask = Task { [weak self] in
             guard let self else { return }
-            beginIceBarReveal()
-            defer { endIceBarReveal() }
-            if !unseen.isEmpty {
-                try? await Task.sleep(for: .milliseconds(400))
+            defer {
+                iceBarRefreshTask = nil
+                lastIceBarRefresh = .now
+                // Ice's button is back where the panel was anchored; place it
+                // from the live position again in case it moved for good.
+                iceBarPanel.updateOriginIfShown()
+            }
+            // MenuBarAgent draws Ice's button in its new state a frame or
+            // two after the click; the picture must show that state.
+            try? await Task.sleep(for: .milliseconds(60))
+            let freeze = Task.isCancelled ? nil : await MenuBarFreezeOverlay.show()
+            iceBarRefreshFreeze = freeze
+            // Revealing without a complete picture would flash the items on
+            // the bar. Only a missing or unread tile is worth that.
+            guard !Task.isCancelled,
+                  freeze?.coversEveryMenuBar == true || !missing.isEmpty || !unread.isEmpty else {
+                logger.notice("Ice Bar refresh \(Task.isCancelled ? "cancelled before revealing" : "skipped: the menu bar could not be pictured", privacy: .public)")
+                removeIceBarRefreshFreeze()
+                return
+            }
+            iceBarRefreshReveals += 1
+            syncNativeVisibility()
+            var captured = false
+            if !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(350))
+            }
+            if !unread.isEmpty, !Task.isCancelled {
+                lastRevealedRead = .now
+                let scanStarted = clock.now
                 await appState.itemManager.cacheItemsRegardless(ignoringRecentMovement: true, refreshingAllOwners: true)
+                logger.notice("Ice Bar refresh: read every app's items in \(scanStarted.duration(to: clock.now), privacy: .public)")
             }
-            for delay in [350, 450, 600] {
-                try? await Task.sleep(for: .milliseconds(delay))
-                if await appState.imageCache.captureMacOS27Images(for: section, onlyIfMissing: false) { break }
+            for delay in [0, 250, 400] where !Task.isCancelled {
+                if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+                if await appState.imageCache.captureMacOS27Images(for: section, onlyIfMissing: false) {
+                    captured = true
+                    break
+                }
             }
+            iceBarRefreshReveals = max(0, iceBarRefreshReveals - 1)
+            syncNativeVisibility()
+            // Keep the picture up until the items are concealed again.
+            await waitForIceBarConcealment(timeout: .milliseconds(1500))
+            removeIceBarRefreshFreeze()
+            logger.notice("Ice Bar refresh \(Task.isCancelled ? "cancelled" : "done", privacy: .public) after \(started.duration(to: clock.now), privacy: .public) (every tile captured: \(captured, privacy: .public))")
         }
     }
 
-    /// Running apps remembered as hidden that have no item in the cache, and
-    /// that no reveal has looked for yet.
+    /// Whether an Ice Bar refresh is running. Ice's button can sit elsewhere
+    /// meanwhile (`IceBarPanel` keeps its anchor).
+    var isRefreshingIceBar: Bool { iceBarRefreshTask != nil }
+
+    /// Stops a running Ice Bar refresh. When the items are about to be shown
+    /// anyway (a double click, an Ice Bar click-through), the menu bar
+    /// picture comes down at once instead of after the refresh winds down.
     @available(macOS 27.0, *)
-    private func unseenHiddenApps() -> [NSRunningApplication] {
-        let hiddenApps = macOS27Controller.rememberedHiddenApps
-        guard !hiddenApps.isEmpty, let cache = appState?.itemManager.itemCache else { return [] }
-        let cachedApps = Set(cache.managedItems.flatMap { item in
-            [item.sourceApplication?.bundleIdentifier, item.owningApplication?.bundleIdentifier, item.tag.namespace.description]
-                .compactMap { $0 }
-        })
-        return NSWorkspace.shared.runningApplications.filter { app in
-            guard let id = app.bundleIdentifier else { return false }
-            return hiddenApps.contains(id) && !cachedApps.contains(id) &&
-                !unseenItemSearches.contains(app.processIdentifier)
+    func cancelIceBarRefresh(showingItems: Bool) {
+        guard let iceBarRefreshTask else { return }
+        iceBarRefreshTask.cancel()
+        if showingItems {
+            removeIceBarRefreshFreeze()
+        }
+    }
+
+    @available(macOS 27.0, *)
+    private func removeIceBarRefreshFreeze() {
+        (iceBarRefreshFreeze as? MenuBarFreezeOverlay)?.remove()
+        iceBarRefreshFreeze = nil
+    }
+
+    /// Waits until the hidden items are concealed again, as far as Ice can
+    /// tell, plus a moment for MenuBarAgent to draw the bar. Returns at once
+    /// when something wants the items shown.
+    @available(macOS 27.0, *)
+    private func waitForIceBarConcealment(timeout: Duration) async {
+        let deadline = ContinuousClock.now + timeout
+        let usesAssessment = MacOS27AssessmentMode.isEnabled && MenuBarAssessmentAssertion27.isAvailable
+        while ContinuousClock.now < deadline {
+            let wantsConcealed = iceBarRevealDepth == 0 && iceBarRefreshReveals == 0 && !isShowingAllItems &&
+                !macOS27Controller.isLayoutEditing && appState?.settings.general.useIceBar == true
+            guard wantsConcealed else { return }
+            if usesAssessment ? assessmentMode.isConcealing : nativeHiding.isConcealing(.hidden) {
+                // MenuBarAgent fades the items out once the assertion is
+                // live: half gone after ~10 ms, ghosts and a shifted Ice
+                // button at ~150 ms, settled by ~280 ms (screenshots,
+                // 2026-11-30). The spacer mode animates its overflow.
+                try? await Task.sleep(for: .milliseconds(usesAssessment ? 350 : 450))
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        logger.notice("Items were not concealed within \(timeout, privacy: .public) of an Ice Bar refresh")
+    }
+
+    /// Running processes that may own a status item Ice hasn't read
+    /// (`MacOS27UnreadProcesses`), and that no reveal has looked in yet.
+    @available(macOS 27.0, *)
+    private func unreadProcesses() -> [MacOS27UnreadProcesses.Process] {
+        guard let cache = appState?.itemManager.itemCache else { return [] }
+        let running = NSWorkspace.shared.runningApplications.map { app in
+            MacOS27UnreadProcesses.Process(
+                pid: app.processIdentifier,
+                bundleIdentifier: app.bundleIdentifier,
+                launchDate: app.launchDate,
+                canOwnStatusItems: app.activationPolicy != .prohibited
+            )
+        }
+        return MacOS27UnreadProcesses.select(
+            running: running,
+            cachedPIDs: Set(cache.managedItems.map { $0.sourcePID ?? $0.ownerPID }),
+            hiddenApps: macOS27Controller.rememberedHiddenApps,
+            searched: unseenItemSearches,
+            lastRevealedRead: lastRevealedRead,
+            ownPID: getpid()
+        )
+    }
+
+    /// Puts every item on the menu bar, or conceals the hidden ones again
+    /// (macOS 27 with the Ice Bar; a double click on Ice's button). While
+    /// every item is shown the Ice Bar stays closed, and Ice's icon shows
+    /// its "shown" state.
+    @available(macOS 27.0, *)
+    func setShowingAllItems(_ show: Bool) {
+        guard let appState, appState.settings.general.useIceBar, isShowingAllItems != show else { return }
+        isShowingAllItems = show
+        logger.notice("\(show ? "Showing every item on the menu bar" : "Concealing the hidden items again", privacy: .public)")
+        if show {
+            cancelIceBarRefresh(showingItems: true)
+            iceBarPanel.close()
+        }
+        for section in sections {
+            section.controlItem.state = show && section.name == .visible ? .showSection : .hideSection
+        }
+        syncNativeVisibility()
+        guard show else { return }
+        // Apps that (re)started while concealed have items that were never
+        // drawn; read them now that they are.
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard let self, isShowingAllItems else { return }
+            lastRevealedRead = .now
+            await appState.itemManager.cacheItemsRegardless(ignoringRecentMovement: true, refreshingAllOwners: true)
         }
     }
 
@@ -406,7 +554,7 @@ final class MenuBarManager: ObservableObject {
         // the bar displays them, except while one is being clicked.
         let usesIceBar = appState.settings.general.useIceBar
         let hideHidden = usesIceBar
-            ? iceBarRevealDepth == 0
+            ? iceBarRevealDepth == 0 && iceBarRefreshReveals == 0 && !isShowingAllItems
             : section(withName: .hidden)?.isHidden == true
         let hideAlwaysHidden = !usesIceBar && !hideHidden && !cache[.alwaysHidden].isEmpty &&
             section(withName: .alwaysHidden)?.isEnabled == true &&
@@ -515,10 +663,10 @@ final class MenuBarManager: ObservableObject {
                     return
                 }
                 needsUserActionToAlignBoundary = false
-                if usesIceBar {
+                if usesIceBar, !appState.imageCache.capturedIceBarImages(for: .hidden, within: .seconds(1)) {
                     // Concealed items aren't drawn, so the Ice Bar can only show
                     // images captured while they're still in the menu bar.
-                    await appState.imageCache.captureMacOS27Images(for: .hidden, onlyIfMissing: true)
+                    await appState.imageCache.captureMacOS27Images(for: .hidden, onlyIfMissing: false)
                     guard !Task.isCancelled, generation == nativeVisibilityGeneration else { return }
                 }
                 nativeHiding.setHidden(false, section: .alwaysHidden, anchorPosition: alwaysAnchor, screen: screen)

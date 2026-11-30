@@ -69,6 +69,15 @@ final class MenuBarItemImageCache: ObservableObject {
     @MainActor private var isUpdating = false
     @MainActor private var pendingSections = Set<MenuBarSection.Name>()
 
+    /// When an Ice Bar capture last got an image for every tile of a section.
+    @MainActor private var lastCompleteIceBarCapture = [MenuBarSection.Name: ContinuousClock.Instant]()
+
+    /// Whether an Ice Bar capture got every tile of `section` within `interval`.
+    @MainActor
+    func capturedIceBarImages(for section: MenuBarSection.Name, within interval: Duration) -> Bool {
+        lastCompleteIceBarCapture[section].map { $0.duration(to: .now) < interval } ?? false
+    }
+
     /// Image capture options.
     private let captureOption: CGWindowImageOption = [.boundsIgnoreFraming, .bestResolution]
 
@@ -565,6 +574,9 @@ final class MenuBarItemImageCache: ObservableObject {
         }
         let missing = items.filter { images[$0.tag] == nil }
         logger.notice("Ice Bar capture (\(section.logString, privacy: .public)): \(result.images.count, privacy: .public) captured, \(missing.count, privacy: .public) of \(items.count, privacy: .public) without an image")
+        if missing.isEmpty, !onlyIfMissing, result.images.count == items.count {
+            lastCompleteIceBarCapture[section] = .now
+        }
         return missing.isEmpty
     }
 

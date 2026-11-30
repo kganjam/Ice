@@ -234,3 +234,93 @@ enum MacOS27SystemItems {
         keptWhileConcealed.contains(identifier) || identifier.hasPrefix("BentoBox")
     }
 }
+
+/// Whether a process still exists. A retained snapshot of a concealed item
+/// outlives its process when the app quits or restarts while concealed.
+enum MacOS27ProcessLiveness {
+    static func isRunning(_ pid: pid_t) -> Bool {
+        pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)
+    }
+
+    /// Whether a retained snapshot can still stand for its item. A runtime
+    /// identity names one AX element of one process, so it ends with that
+    /// process: the restarted app's item gets a new identity once it is read.
+    /// An accessibility identifier is republished by the restarted process,
+    /// so its snapshot stays while an app with that bundle identifier runs.
+    static func keepsSnapshot(
+        isRuntimeIdentity: Bool,
+        processIsRunning: Bool,
+        appIsRunning: Bool
+    ) -> Bool {
+        appIsRunning && (processIsRunning || !isRuntimeIdentity)
+    }
+}
+
+/// Processes that may own a status item Ice hasn't read. Concealed items
+/// aren't drawn on macOS 27, and an item that was never drawn is not
+/// enumerated, so an app that (re)started while items were concealed has no
+/// tile until the items are revealed and re-read.
+enum MacOS27UnreadProcesses {
+    struct Process: Equatable {
+        let pid: pid_t
+        let bundleIdentifier: String?
+        let launchDate: Date?
+        /// A regular or accessory app; background-only processes can't own
+        /// a status item.
+        let canOwnStatusItems: Bool
+    }
+
+    /// A process qualifies if no cached item belongs to it, no reveal has
+    /// looked for it yet, and either its app is remembered as owning only
+    /// hidden items or it started after the last read of the revealed bar.
+    /// A cached snapshot of a process that has since exited doesn't count:
+    /// matching is by process, not by bundle identifier.
+    static func select(
+        running: [Process],
+        cachedPIDs: Set<pid_t>,
+        hiddenApps: Set<String>,
+        searched: Set<pid_t>,
+        lastRevealedRead: Date,
+        ownPID: pid_t
+    ) -> [Process] {
+        running.filter { process in
+            guard process.pid != ownPID,
+                  !cachedPIDs.contains(process.pid),
+                  !searched.contains(process.pid) else { return false }
+            if let id = process.bundleIdentifier, hiddenApps.contains(id) {
+                return true
+            }
+            guard process.canOwnStatusItems, let launched = process.launchDate else { return false }
+            return launched > lastRevealedRead
+        }
+    }
+}
+
+/// Tells single clicks on Ice's button from double clicks. The first click
+/// acts at once, so a single click gains no delay; a second click within the
+/// system's double-click interval is reported as a double click.
+struct IceButtonClickTracker {
+    enum Kind: Equatable {
+        case single
+        case double
+    }
+
+    private var lastClickTime: TimeInterval?
+    /// Whether every item was on the bar before the first click of the
+    /// latest pair (that click has already acted on it).
+    private(set) var wasShowingAllBeforeFirstClick = false
+
+    mutating func register(at time: TimeInterval, interval: TimeInterval, isShowingAll: Bool) -> Kind {
+        if let last = lastClickTime, time >= last, time - last <= interval {
+            lastClickTime = nil // A third click starts a new pair.
+            return .double
+        }
+        lastClickTime = time
+        wasShowingAllBeforeFirstClick = isShowingAll
+        return .single
+    }
+
+    /// What a double click does: show every item, unless they were already
+    /// shown before the pair began (its first click has hidden them again).
+    var doubleClickShowsAll: Bool { !wasShowingAllBeforeFirstClick }
+}

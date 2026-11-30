@@ -161,11 +161,19 @@ final class MacOS27MenuBarController {
         var candidates = [MenuBarItem]()
         var retiredIdentifiers = Set<String>()
         for (identifier, item) in snapshots where itemsByIdentifier[identifier] == nil {
-            let ownerIsAvailable = if let bundleIdentifier = knownBundleIdentifiers[identifier] {
+            let appIsRunning = if let bundleIdentifier = knownBundleIdentifiers[identifier] {
                 runningBundleIdentifiers.contains(bundleIdentifier)
             } else {
                 false
             }
+            // An app restarted while concealed (Tailscale on 2026-11-30) left
+            // a snapshot of its old process that counted as the app's tile;
+            // the new process's item was never looked for.
+            let ownerIsAvailable = MacOS27ProcessLiveness.keepsSnapshot(
+                isRuntimeIdentity: MacOS27RuntimeItemIdentity.isStoredIdentifier(identifier),
+                processIsRunning: MacOS27ProcessLiveness.isRunning(item.sourcePID ?? item.ownerPID),
+                appIsRunning: appIsRunning
+            )
             guard ownerIsAvailable else {
                 retiredIdentifiers.insert(identifier)
                 continue

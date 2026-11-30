@@ -118,21 +118,36 @@ enum ScreenCapture {
         let scale: CGFloat
     }
 
+    private static let excludedWindowsLock = NSLock()
+    private static var _excludedWindowIDs = Set<CGWindowID>()
+
+    /// Ice's own windows that menu bar captures leave out: the still picture
+    /// `MenuBarFreezeOverlay` lays over the bar while concealed items are
+    /// briefly revealed. Captures must see the live bar underneath it.
+    static var excludedWindowIDs: Set<CGWindowID> {
+        get { excludedWindowsLock.withLock { _excludedWindowIDs } }
+        set { excludedWindowsLock.withLock { _excludedWindowIDs = newValue } }
+    }
+
     /// Take one composited screen-region screenshot, then crop by live AX frames.
     /// Window/stream capture does not preserve all hosted status-item pixels on
     /// macOS 27. This screenshot API captures what is actually on the display.
+    /// While `excludedWindowIDs` is set, a display capture that leaves those
+    /// windows out is used instead; it still has every status item's pixels
+    /// (measured on 27.2 with an opaque window over the bar).
     @available(macOS 27.0, *)
     static func captureMenuBarDisplayStrip(
-        displayID: CGDirectDisplayID
+        displayID: CGDirectDisplayID,
+        height: CGFloat = 40
     ) async -> MenuBarCapture? {
         guard cachedCheckPermissions() else { return nil }
         let displayFrame = CGDisplayBounds(displayID)
-        guard displayFrame.width > 0, displayFrame.height > 0 else { return nil }
+        guard displayFrame.width > 0, displayFrame.height > 0, height > 0 else { return nil }
         let stripFrame = CGRect(
             x: displayFrame.minX,
             y: displayFrame.minY,
             width: displayFrame.width,
-            height: min(40, displayFrame.height)
+            height: min(height, displayFrame.height)
         )
         // CGDisplayPixelsWide reports points for scaled (Retina) display modes,
         // which captures a blurry 1x image. Use the mode's backing pixels.
@@ -146,9 +161,31 @@ enum ScreenCapture {
         configuration.height = max(1, Int((stripFrame.height * scale).rounded()))
 
         do {
-            let output = try await SCScreenshotManager.captureScreenshot(
-                rect: stripFrame, configuration: configuration
-            )
+            let output: SCScreenshotOutput
+            let excluded = excludedWindowIDs
+            if excluded.isEmpty {
+                output = try await SCScreenshotManager.captureScreenshot(
+                    rect: stripFrame, configuration: configuration
+                )
+            } else {
+                // A window ordered in a moment ago may not be listed yet, and
+                // a capture that included the picture would crop the frozen
+                // bar (app menu titles where hidden items are drawn).
+                var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                for _ in 0..<3 where content.windows.filter({ excluded.contains($0.windowID) }).count < excluded.count {
+                    try await Task.sleep(for: .milliseconds(40))
+                    content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                }
+                guard let display = content.displays.first(where: { $0.displayID == displayID }) else { return nil }
+                let windows = content.windows.filter { excluded.contains($0.windowID) }
+                guard windows.count == excluded.count else { return nil }
+                let filter = SCContentFilter(display: display, excludingWindows: windows)
+                // Display-local points.
+                configuration.sourceRect = CGRect(origin: .zero, size: stripFrame.size)
+                output = try await SCScreenshotManager.captureScreenshot(
+                    contentFilter: filter, configuration: configuration
+                )
+            }
             guard let image = output.sdrImage else { return nil }
             return MenuBarCapture(
                 image: image,

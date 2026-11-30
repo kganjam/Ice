@@ -15,7 +15,11 @@ with additional hardening. Every macOS 27 path is gated on
 
 - Hiding and showing the Hidden section with Ice's button or a hotkey.
 - The Ice Bar: clicking Ice's button shows the hidden items in a bar below
-  it, with an adjustable background opacity.
+  it, with an adjustable background opacity. Its tiles are brought up to date
+  each time it opens (see Thumbnails).
+- Double-clicking Ice's button (Ice Bar mode) puts every item on the menu bar
+  itself; another double click, a single click or the hotkey conceals them
+  again. The first click of a double click opens the Ice Bar for a moment.
 - The Menu Bar Layout editor: item thumbnails and moving items between sections.
 - Menu bar appearance settings.
 - Native input for every other item. The clock still opens Notification Center.
@@ -68,10 +72,23 @@ drawn, so Ice Bar images are captured just before concealing and whenever items
 are revealed. Screen Recording is only needed for these images. The image cache
 is set up before the first item scan, so the capture before the first conceal
 at launch works (before 0.12.0-macos27.129 it was skipped, and every tile showed
-its app's icon until Layout or an Ice Bar click revealed the items). An item
-registered after the conceal (an app started after Ice) was never drawn: the
-first time the Ice Bar opens with such a tile, Ice reveals the items for about
-half a second to capture it, once per item.
+its app's icon until Layout or an Ice Bar click revealed the items).
+
+Since 0.12.0-macos27.132 every opening of the Ice Bar refreshes it (unless one
+did within 2 s): Ice lays a still picture of the menu bar over it
+(`MenuBarFreezeOverlay`, a window just above status-bar level), reveals the
+hidden items underneath, captures every tile, and conceals again, in about a
+second. The captures leave the picture out (`SCContentFilter(display:excludingWindows:)`
+still sees the status items under an opaque window, measured on 27.2), so the
+bar doesn't visibly change. If a process may own an item Ice hasn't read (a
+hidden app's process, or any app launched since the last read while revealed),
+the refresh also rescans every app's items. Without a picture of every menu
+bar the refresh reveals only when a tile is missing or unread. Before .132 a
+tile kept the image from whenever it was first taken (OneDrive's sync state,
+Teams' presence), and an app restarted while concealed was missing until
+Settings ▸ Layout revealed the items: its old process's snapshot was kept
+because its bundle was still running, so the new process was never looked
+for. Snapshots of runtime-identity items now go with their process.
 
 ## Hardening in this branch
 
@@ -97,9 +114,19 @@ write menu bar captures, per-item crops and their frames to
 
 Useful log lines (`/usr/bin/log show --predicate 'subsystem == "com.jordanbaird.Ice"'`):
 `Ice Bar capture (hidden): N captured, M of K without an image` before each
-conceal, `Concealing; allowed apps: …`, `Apps in the visible section: …` when
+conceal, `Ice Bar refresh: N tiles, M without an image, K processes with unread
+items (…)` and `Ice Bar refresh done after … (every tile captured: …)` on each
+opening, `Showing every item on the menu bar` / `Concealing the hidden items
+again` for the double-click toggle, `Concealing; allowed apps: …`, `Apps in the visible section: …` when
 that memory changes, and the `runs from … but LaunchServices resolves it to …`
 warning described under the assessment mode.
+
+`defaults write com.jordanbaird.Ice MacOS27DebugCommands -bool true` (read at
+launch) lets a script press Ice's button without Accessibility: post the
+distributed notification `com.jordanbaird.Ice.debugCommand` with the object
+`click`, `doubleClick` or `state` (logs whether all items are shown, the Ice
+Bar is open, a click-through is active and the items are concealed). See
+`MacOS27DebugCommands.swift`.
 
 ## Building
 
@@ -243,8 +270,8 @@ an app dropped out of the allow-list and stayed hidden until Layout was opened.
 An app leaves the memory when none of its items is in the visible section.
 Apps whose items are all hidden are remembered too (`hiddenApps`): one that
 starts after the conceal (at login, or after an update) has an item that was
-never drawn and so isn't enumerated, and opening the Ice Bar then reveals the
-items once for that process to find and capture it. Items whose process has
+never drawn and so isn't enumerated; the next Ice Bar refresh rescans for
+that process. Items whose process has
 no bundle identifier (ChatGPT Classic's helper) can't be allowed at all and
 are listed in the Ice Bar when they are in the visible section.
 

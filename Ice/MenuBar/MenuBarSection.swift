@@ -230,6 +230,10 @@ final class MenuBarSection {
             return
         }
 
+        // A double click put every item on the bar; hiding ends that.
+        if #available(macOS 27.0, *), menuBarManager.isShowingAllItems {
+            menuBarManager.setShowingAllItems(false)
+        }
         menuBarManager.iceBarPanel.close() // Make sure Ice Bar is always closed.
         menuBarManager.showOnHoverAllowed = true
 

@@ -144,6 +144,63 @@ enum MacOS27DynamicItemStateTests {
         let native = nativeRegistry.identity(for: app1, owner: "self", now: 0, equals: { CFEqual($0, $1) })
         check(native == nativeRegistry.identity(for: app2, owner: "self", now: 1, equals: { CFEqual($0, $1) }),
               "separately created equal AX handles map to the same token without pointer comparison")
+
+        // Snapshots of concealed items whose process exited (Tailscale
+        // relaunched at 14:08 on 2026-11-30 while items were concealed).
+        check(MacOS27ProcessLiveness.isRunning(getpid()), "this process is running")
+        check(!MacOS27ProcessLiveness.isRunning(0) && !MacOS27ProcessLiveness.isRunning(-1), "non-positive pids are never running")
+        check(!MacOS27ProcessLiveness.keepsSnapshot(isRuntimeIdentity: true, processIsRunning: false, appIsRunning: true),
+              "a runtime identity ends with its process even though the restarted app runs")
+        check(MacOS27ProcessLiveness.keepsSnapshot(isRuntimeIdentity: false, processIsRunning: false, appIsRunning: true),
+              "an accessibility identifier outlives its process while the app runs again")
+        check(!MacOS27ProcessLiveness.keepsSnapshot(isRuntimeIdentity: false, processIsRunning: false, appIsRunning: false),
+              "nothing is kept for an app that quit")
+        check(MacOS27ProcessLiveness.keepsSnapshot(isRuntimeIdentity: true, processIsRunning: true, appIsRunning: true),
+              "a live process keeps its runtime identity")
+
+        let iceLaunch = Date(timeIntervalSince1970: 1_000)
+        typealias Proc = MacOS27UnreadProcesses.Process
+        let restartedTailscale = Proc(pid: 200, bundleIdentifier: "io.tailscale.ipn.macsys",
+                                      launchDate: Date(timeIntervalSince1970: 5_000), canOwnStatusItems: true)
+        let oldZoom = Proc(pid: 201, bundleIdentifier: "us.zoom.xos", launchDate: Date(timeIntervalSince1970: 500), canOwnStatusItems: true)
+        let newSafari = Proc(pid: 202, bundleIdentifier: "com.apple.Safari", launchDate: Date(timeIntervalSince1970: 6_000), canOwnStatusItems: true)
+        let newDaemon = Proc(pid: 203, bundleIdentifier: "com.example.daemon", launchDate: Date(timeIntervalSince1970: 6_000), canOwnStatusItems: false)
+        let oldUnknown = Proc(pid: 204, bundleIdentifier: "com.example.old", launchDate: Date(timeIntervalSince1970: 400), canOwnStatusItems: true)
+        let ice = Proc(pid: 1, bundleIdentifier: "com.jordanbaird.Ice", launchDate: iceLaunch, canOwnStatusItems: true)
+        let running = [restartedTailscale, oldZoom, newSafari, newDaemon, oldUnknown, ice]
+        // The stale Tailscale snapshot carries the old pid 100.
+        let unread = MacOS27UnreadProcesses.select(
+            running: running, cachedPIDs: [100, 201], hiddenApps: ["io.tailscale.ipn.macsys", "us.zoom.xos"],
+            searched: [], lastRevealedRead: iceLaunch, ownPID: 1
+        )
+        check(unread.contains(restartedTailscale), "a restarted hidden app is unread although a snapshot of its old process is cached")
+        check(!unread.contains(oldZoom), "a hidden app whose live process has a cached item is read")
+        check(unread.contains(newSafari), "an app started after the last revealed read may own an unread item")
+        check(!unread.contains(newDaemon), "a background-only process can't own a status item")
+        check(!unread.contains(oldUnknown), "an app that ran during the last revealed read was read then")
+        check(!unread.contains(ice), "Ice itself is never unread")
+        let again = MacOS27UnreadProcesses.select(
+            running: running, cachedPIDs: [100, 201], hiddenApps: ["io.tailscale.ipn.macsys", "us.zoom.xos"],
+            searched: Set(unread.map(\.pid)), lastRevealedRead: iceLaunch, ownPID: 1
+        )
+        check(again.isEmpty, "each process is looked for once")
+        let afterRead = MacOS27UnreadProcesses.select(
+            running: running, cachedPIDs: [201], hiddenApps: [],
+            searched: [], lastRevealedRead: Date(timeIntervalSince1970: 7_000), ownPID: 1
+        )
+        check(afterRead.isEmpty, "a read of the revealed bar after the launches settles them")
+
+        var clicks = IceButtonClickTracker()
+        check(clicks.register(at: 10.0, interval: 0.5, isShowingAll: false) == .single, "the first click acts at once as a single click")
+        check(clicks.register(at: 10.3, interval: 0.5, isShowingAll: false) == .double, "a second click within the interval is a double click")
+        check(clicks.doubleClickShowsAll, "a double click from the concealed bar shows every item")
+        check(clicks.register(at: 10.5, interval: 0.5, isShowingAll: true) == .single, "a third click starts a new pair")
+        check(clicks.register(at: 11.2, interval: 0.5, isShowingAll: false) == .single, "a click after the interval is single")
+        check(clicks.register(at: 11.4, interval: 0.5, isShowingAll: false) == .double, "and the next quick one is double")
+        _ = clicks.register(at: 20.0, interval: 0.5, isShowingAll: true)
+        check(clicks.register(at: 20.2, interval: 0.5, isShowingAll: false) == .double && !clicks.doubleClickShowsAll,
+              "a double click while every item is shown hides them (its first click already did)")
+        check(clicks.register(at: 19.0, interval: 0.5, isShowingAll: false) == .single, "a clock going backwards never makes a double click")
         print("\(assertions) dynamic-item assertions passed")
     }
 }

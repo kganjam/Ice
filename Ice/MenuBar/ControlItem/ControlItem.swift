@@ -539,6 +539,68 @@ final class ControlItem {
         ControlItemDefaults[.preferredPosition, autosaveName] = cached
     }
 
+    /// Tells a double click on Ice's button from a single one (macOS 27, Ice Bar).
+    private var clickTracker = IceButtonClickTracker()
+    /// Bumped by every plain click in Ice Bar mode, so an older click's
+    /// deferred toggle doesn't undo a newer click.
+    private var plainClickGeneration: UInt64 = 0
+
+    /// A plain click on Ice's button with the Ice Bar on macOS 27. A single
+    /// click acts at once: it opens or closes the Ice Bar, ends a running
+    /// click-through, or conceals the items a double click put on the bar.
+    /// A second click within the double-click interval puts every item on
+    /// the menu bar, or leaves them concealed if they were shown before the
+    /// pair began. `time` is the click's system uptime.
+    @available(macOS 27.0, *)
+    func performIceBarModeClick(at time: TimeInterval) {
+        guard let appState, identifier == .visible else { return }
+        let menuBarManager = appState.menuBarManager
+        plainClickGeneration &+= 1
+        let kind = clickTracker.register(
+            at: time,
+            interval: NSEvent.doubleClickInterval,
+            isShowingAll: menuBarManager.isShowingAllItems
+        )
+        // Checked before anything else: the first click may have started an
+        // Ice Bar refresh or ended a click-through, and the second must not
+        // be taken for a click that cancels one.
+        if kind == .double {
+            menuBarManager.setShowingAllItems(clickTracker.doubleClickShowsAll)
+            return
+        }
+        if menuBarManager.isShowingAllItems {
+            menuBarManager.setShowingAllItems(false)
+            return
+        }
+        // A plain click while an Ice Bar click-through has the items revealed
+        // (another item's menu or window is open): close it and conceal
+        // again, rather than toggling the section.
+        if menuBarManager.isIceBarRevealActive {
+            menuBarManager.cancelIceBarReveal()
+            return
+        }
+        // The reveal may already have ended while the window the click
+        // opened is still up (DisplayLink Manager's popover): close it
+        // and consume the click rather than opening the Ice Bar.
+        if !appState.itemManager.concealedClickOwnerPIDs.isEmpty {
+            let generation = plainClickGeneration
+            Task { [weak self] in
+                guard let self, let menuBarManager = self.appState?.menuBarManager else { return }
+                if await menuBarManager.closeClickThroughWindows() { return }
+                // Nothing was open: behave like a normal click, unless a
+                // newer click (a double click's second) came meanwhile.
+                guard generation == plainClickGeneration else { return }
+                menuBarManager.prepareForControlToggle()
+                menuBarManager.section(withName: .hidden)?.toggle()
+            }
+            return
+        }
+        if let section = menuBarManager.section(withName: sectionName), section.canToggleVisibility {
+            menuBarManager.prepareForControlToggle()
+            section.toggle()
+        }
+    }
+
     /// Performs the control item's action.
     @objc private func performAction() {
         guard let menuBarManager = appState?.menuBarManager else { return }
@@ -576,6 +638,13 @@ final class ControlItem {
 
         if modifierFlags == .control {
             showMenu()
+            return
+        }
+
+        if #available(macOS 27.0, *), modifierFlags.isEmpty, identifier == .visible,
+           appState?.settings.general.useIceBar == true {
+            let uptime = ProcessInfo.processInfo.systemUptime
+            performIceBarModeClick(at: eventIsFreshButtonClick ? event?.timestamp ?? uptime : uptime)
             return
         }
 

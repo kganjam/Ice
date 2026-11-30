@@ -108,6 +108,18 @@ final class IceBarPanel: NSPanel {
         cancellables = c
     }
 
+    /// The midpoint of Ice's button when the panel was last placed under it.
+    /// An Ice Bar refresh reveals the items, and MenuBarAgent's own items to
+    /// the right of Ice's button come back and push it left meanwhile; the
+    /// panel keeps this anchor until the refresh is over.
+    private var iceIconAnchorX: CGFloat?
+
+    /// Places the panel again, if it is shown (after an Ice Bar refresh).
+    func updateOriginIfShown() {
+        guard isVisible, let screen else { return }
+        updateOrigin(for: screen)
+    }
+
     /// Updates the panel's frame origin for display on the given screen.
     private func updateOrigin(for screen: NSScreen) {
         guard let appState else {
@@ -147,14 +159,20 @@ final class IceBarPanel: NSPanel {
                 let upperBound = screen.frame.maxX - frame.width
 
                 if #available(macOS 27.0, *) {
-                    guard
-                        lowerBound <= upperBound,
-                        let itemBounds = MacOS27MenuBarItemProvider.ownMenuBarItems()
-                            .first(matching: .visibleControlItem)?.bounds
-                    else {
+                    guard lowerBound <= upperBound else {
                         return originForRightOfScreen
                     }
-                    return CGPoint(x: (itemBounds.midX - frame.width / 2).clamped(to: lowerBound...upperBound), y: originY)
+                    let anchorX: CGFloat
+                    if appState.menuBarManager.isRefreshingIceBar, let iceIconAnchorX {
+                        anchorX = iceIconAnchorX
+                    } else if let itemBounds = MacOS27MenuBarItemProvider.ownMenuBarItems()
+                        .first(matching: .visibleControlItem)?.bounds {
+                        anchorX = itemBounds.midX
+                        iceIconAnchorX = anchorX
+                    } else {
+                        return originForRightOfScreen
+                    }
+                    return CGPoint(x: (anchorX - frame.width / 2).clamped(to: lowerBound...upperBound), y: originY)
                 }
 
                 guard
@@ -223,7 +241,7 @@ final class IceBarPanel: NSPanel {
         orderFrontRegardless()
 
         if #available(macOS 27.0, *) {
-            appState.menuBarManager.captureMissingIceBarImages(for: section)
+            appState.menuBarManager.refreshIceBar(for: section)
         }
 
         if #available(macOS 27.0, *), outsideClickMonitor == nil {
@@ -586,6 +604,9 @@ private struct IceBarItemView: View {
                     }
                     return
                 }
+                // The click-through shows the items; a refresh's picture of
+                // the bar would hide the clicked one.
+                menuBarManager.cancelIceBarRefresh(showingItems: true)
                 Task {
                     await itemManager.clickConcealedItem(item, with: .left)
                 }
@@ -609,6 +630,7 @@ private struct IceBarItemView: View {
             }
             menuBarManager.section(withName: section)?.hide()
             if #available(macOS 27.0, *) {
+                menuBarManager.cancelIceBarRefresh(showingItems: true)
                 Task {
                     await itemManager.clickConcealedItem(item, with: .right)
                 }
@@ -640,10 +662,13 @@ private struct IceBarItemView: View {
 
     /// The icon of the app that owns the item, sized like a menu bar item.
     private var applicationIcon: NSImage? {
-        guard
-            let application = NSRunningApplication(processIdentifier: item.sourcePID ?? item.ownerPID),
-            let icon = application.icon?.copy() as? NSImage
-        else {
+        // A retained snapshot can outlive its process (the app restarted
+        // while concealed); the app's other copy still has the icon.
+        let application = NSRunningApplication(processIdentifier: item.sourcePID ?? item.ownerPID) ?? {
+            guard case .string(let bundleIdentifier) = item.tag.namespace else { return nil }
+            return NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first
+        }()
+        guard let icon = application?.icon?.copy() as? NSImage else {
             return nil
         }
         // Same slot metrics as extracted glyphs (IceBarGlyphImages), so app
