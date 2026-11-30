@@ -11,6 +11,11 @@ import OSLog
 /// The reveal happens underneath, so the bar doesn't visibly change. Ice's
 /// own menu bar captures leave these windows out
 /// (`ScreenCapture.excludedWindowIDs`) and see the live bar.
+///
+/// The picture takes the clicks meant for the bar (`onClick`): underneath,
+/// the revealed items have moved everything, Ice's button included (about
+/// 35 pt left on 2026-11-30), so a click let through would land on another
+/// item.
 @available(macOS 27.0, *)
 @MainActor
 final class MenuBarFreezeOverlay {
@@ -23,6 +28,16 @@ final class MenuBarFreezeOverlay {
 
     private var windows = [NSWindow]()
     private var watchdog: Task<Void, Never>?
+
+    /// Called with a left mouse-up (the phase Ice's button acts on) or a
+    /// right or other mouse-down on the picture.
+    var onClick: ((NSEvent) -> Void)? {
+        didSet {
+            for window in windows {
+                (window.contentView as? PictureView)?.onClick = onClick
+            }
+        }
+    }
 
     /// Whether every screen that shows a menu bar is covered. Otherwise a
     /// reveal would be seen on the uncovered one.
@@ -61,18 +76,25 @@ final class MenuBarFreezeOverlay {
         }
 
         let windows = pictures.map { picture in
-            let window = NSWindow(contentRect: picture.frame, styleMask: .borderless, backing: .buffered, defer: false)
-            // Above MenuBarAgent's bar (status bar level), never key or main,
-            // and transparent to the mouse.
+            // Above MenuBarAgent's bar (status bar level), never key or main.
+            // Non-activating, like the Ice Bar, so a click on it doesn't
+            // bring Ice forward.
+            let window = NSPanel(
+                contentRect: picture.frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
             window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
             window.isOpaque = true
             window.hasShadow = false
             window.backgroundColor = .black
-            window.ignoresMouseEvents = true
+            window.hidesOnDeactivate = false
+            window.becomesKeyOnlyIfNeeded = true
             window.isReleasedWhenClosed = false
             window.animationBehavior = .none
             window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
-            let view = NSView(frame: NSRect(origin: .zero, size: picture.frame.size))
+            let view = PictureView(frame: NSRect(origin: .zero, size: picture.frame.size))
             view.wantsLayer = true
             view.layer?.contents = picture.image
             view.layer?.contentsGravity = .resize
@@ -97,10 +119,34 @@ final class MenuBarFreezeOverlay {
         return overlay
     }
 
+    /// Sends a left click at `point` (AppKit screen coordinates) through the
+    /// picture's own window, as the window server would deliver one, for
+    /// `MacOS27DebugCommands`. Returns false when no picture is there.
+    func simulateClick(at point: NSPoint) -> Bool {
+        guard let window = windows.first(where: { $0.frame.contains(point) }) else { return false }
+        let local = window.convertPoint(fromScreen: point)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(
+                with: type,
+                location: local,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: type == .leftMouseDown ? 1 : 0
+            ) else { return false }
+            window.sendEvent(event)
+        }
+        return true
+    }
+
     /// Takes the picture down. Safe to call more than once.
     func remove() {
         watchdog?.cancel()
         watchdog = nil
+        onClick = nil
         guard !windows.isEmpty else { return }
         for window in windows {
             window.orderOut(nil)
@@ -108,4 +154,17 @@ final class MenuBarFreezeOverlay {
         ScreenCapture.excludedWindowIDs.subtract(windows.map { CGWindowID($0.windowNumber) })
         windows.removeAll()
     }
+}
+
+/// The picture, which takes every click on it. It acts on the first click
+/// although Ice isn't active.
+@available(macOS 27.0, *)
+private final class PictureView: NSView {
+    var onClick: ((NSEvent) -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) { onClick?(event) }
+    override func rightMouseDown(with event: NSEvent) { onClick?(event) }
+    override func otherMouseDown(with event: NSEvent) { onClick?(event) }
 }

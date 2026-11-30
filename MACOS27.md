@@ -83,7 +83,13 @@ still sees the status items under an opaque window, measured on 27.2), so the
 bar doesn't visibly change. If a process may own an item Ice hasn't read (a
 hidden app's process, or any app launched since the last read while revealed),
 the refresh also rescans every app's items. Without a picture of every menu
-bar the refresh reveals only when a tile is missing or unread. Before .132 a
+bar the refresh reveals only when a tile is missing or unread. The picture
+takes the clicks meant for the bar: under it the revealed items push Ice's
+button left (x 1891 → 1825 on the Dell, 2026-11-30), so a click let through
+would hit another item. A mouse-up on the pictured Ice button counts as a
+click on the button (a slower double click's second click, or closing the
+Ice Bar again); any other click on the picture is lost, closes the Ice Bar
+and ends the refresh. Before .132 a
 tile kept the image from whenever it was first taken (OneDrive's sync state,
 Teams' presence), and an app restarted while concealed was missing until
 Settings ▸ Layout revealed the items: its old process's snapshot was kept
@@ -125,8 +131,10 @@ warning described under the assessment mode.
 launch) lets a script press Ice's button without Accessibility: post the
 distributed notification `com.jordanbaird.Ice.debugCommand` with the object
 `click`, `doubleClick` or `state` (logs whether all items are shown, the Ice
-Bar is open, a click-through is active and the items are concealed). See
-`MacOS27DebugCommands.swift`.
+Bar is open, a click-through is active and the items are concealed), or,
+while a refresh has its picture up, `pictureClickButton` / `pictureClickAway`
+(a click sent through the picture's own window; the window server's delivery
+to it is the one step these don't cover). See `MacOS27DebugCommands.swift`.
 
 ## Building
 

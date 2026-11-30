@@ -103,6 +103,8 @@ final class MenuBarManager: ObservableObject {
     private var iceBarRefreshTask: Task<Void, Never>?
     /// The menu bar picture a refresh reveals under (`MenuBarFreezeOverlay`).
     private var iceBarRefreshFreeze: AnyObject?
+    /// Where the picture shows Ice's button (CoreGraphics coordinates).
+    private var iceBarRefreshIceButton: CGRect?
     /// Reveals held by Ice Bar refreshes. Separate from `iceBarRevealDepth`,
     /// which belongs to click-throughs: a click on Ice's button cancels a
     /// click-through, and must not mistake a refresh for one.
@@ -349,6 +351,7 @@ final class MenuBarManager: ObservableObject {
             guard let self else { return }
             defer {
                 iceBarRefreshTask = nil
+                iceBarRefreshIceButton = nil
                 lastIceBarRefresh = .now
                 // Ice's button is back where the panel was anchored; place it
                 // from the live position again in case it moved for good.
@@ -357,8 +360,13 @@ final class MenuBarManager: ObservableObject {
             // MenuBarAgent draws Ice's button in its new state a frame or
             // two after the click; the picture must show that state.
             try? await Task.sleep(for: .milliseconds(60))
+            let iceButton = MacOS27MenuBarItemProvider.ownMenuBarItems().first(matching: .visibleControlItem)?.bounds
             let freeze = Task.isCancelled ? nil : await MenuBarFreezeOverlay.show()
+            freeze?.onClick = { [weak self] event in
+                self?.handleClickOnIceBarRefreshFreeze(event, iceButton: iceButton)
+            }
             iceBarRefreshFreeze = freeze
+            iceBarRefreshIceButton = iceButton
             // Revealing without a complete picture would flash the items on
             // the bar. Only a missing or unread tile is worth that.
             guard !Task.isCancelled,
@@ -372,6 +380,11 @@ final class MenuBarManager: ObservableObject {
             var captured = false
             if !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(350))
+            }
+            if let iceButton, !Task.isCancelled,
+               let revealed = MacOS27MenuBarItemProvider.ownMenuBarItems().first(matching: .visibleControlItem)?.bounds,
+               revealed.minX != iceButton.minX {
+                logger.notice("Ice Bar refresh: Ice's button at x \(iceButton.minX, privacy: .public) on the picture, \(revealed.minX, privacy: .public) under it")
             }
             if !unread.isEmpty, !Task.isCancelled {
                 lastRevealedRead = .now
@@ -409,6 +422,50 @@ final class MenuBarManager: ObservableObject {
         if showingItems {
             removeIceBarRefreshFreeze()
         }
+    }
+
+    /// A click on the menu bar picture of a running Ice Bar refresh. One on
+    /// the pictured Ice button is a click on the button (a double click's
+    /// second, or closing the Ice Bar). Any other is lost, since what it
+    /// was aimed at has moved under the picture; it closes the Ice Bar like
+    /// any click outside it, and ends the refresh so the live bar is back
+    /// for the next click. `iceButton` is in CoreGraphics coordinates.
+    @available(macOS 27.0, *)
+    private func handleClickOnIceBarRefreshFreeze(_ event: NSEvent, iceButton: CGRect?) {
+        let location = event.window.map { $0.convertPoint(toScreen: event.locationInWindow) } ?? NSEvent.mouseLocation
+        let primaryHeight = NSScreen.screens.first?.frame.maxY ?? 0
+        let button = iceButton.map {
+            CGRect(x: $0.minX, y: primaryHeight - $0.maxY, width: $0.width, height: $0.height).insetBy(dx: -2, dy: -2)
+        }
+        if event.type == .leftMouseUp, !event.modifierFlags.contains(.control),
+           let button, button.contains(location) {
+            logger.notice("Click on Ice's button in the menu bar picture")
+            controlItem(withName: .visible)?.performIceBarModeClick(at: event.timestamp)
+        } else {
+            logger.notice("Click on the menu bar picture away from Ice's button; closing the Ice Bar")
+            cancelIceBarRefresh(showingItems: false)
+            if iceBarPanel.isVisible {
+                iceBarPanel.hide()
+            }
+        }
+    }
+
+    /// Clicks the menu bar picture of a running Ice Bar refresh through its
+    /// own window, on the pictured Ice button or away from it, for
+    /// `MacOS27DebugCommands`. Returns false when no picture is up.
+    @available(macOS 27.0, *)
+    func debugClickIceBarRefreshFreeze(onIceButton: Bool) -> Bool {
+        guard let freeze = iceBarRefreshFreeze as? MenuBarFreezeOverlay else { return false }
+        let primaryHeight = NSScreen.screens.first?.frame.maxY ?? 0
+        let point: NSPoint
+        if onIceButton {
+            guard let button = iceBarRefreshIceButton else { return false }
+            point = NSPoint(x: button.midX, y: primaryHeight - button.midY)
+        } else {
+            guard let screen = NSScreen.main else { return false }
+            point = NSPoint(x: screen.frame.minX + 200, y: screen.frame.maxY - 5)
+        }
+        return freeze.simulateClick(at: point)
     }
 
     @available(macOS 27.0, *)

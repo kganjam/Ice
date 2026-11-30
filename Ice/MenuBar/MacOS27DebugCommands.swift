@@ -16,6 +16,11 @@ import OSLog
 /// - `click`: a single click on Ice's button.
 /// - `doubleClick`: two clicks 150 ms apart.
 /// - `state`: logs what the button would act on.
+/// - `pictureClickButton` / `pictureClickAway`: while an Ice Bar refresh has
+///   its menu bar picture up, a click through the picture's window on the
+///   pictured Ice button, or away from it. Post `click`, wait ~0.4 s (the
+///   items are revealed under the picture by then), then post one of these
+///   for a slow double click or a click elsewhere mid-refresh.
 ///
 /// For example:
 /// `xcrun swift -e 'import Foundation; DistributedNotificationCenter.default().postNotificationName(.init("com.jordanbaird.Ice.debugCommand"), object: "doubleClick", userInfo: nil, deliverImmediately: true)'`
@@ -54,6 +59,10 @@ enum MacOS27DebugCommands {
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(150))
                 button.performIceBarModeClick(at: ProcessInfo.processInfo.systemUptime)
+            }
+        case "pictureClickButton", "pictureClickAway":
+            if !menuBarManager.debugClickIceBarRefreshFreeze(onIceButton: command == "pictureClickButton") {
+                logger.notice("No menu bar picture is up")
             }
         case "state":
             logger.notice("State: showing all \(menuBarManager.isShowingAllItems, privacy: .public), Ice Bar open \(menuBarManager.iceBarPanel.isVisible, privacy: .public), click-through \(menuBarManager.isIceBarRevealActive, privacy: .public), concealing \(menuBarManager.macOS27Controller.isConcealingItems, privacy: .public)")
